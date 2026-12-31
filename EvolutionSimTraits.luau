@@ -11,6 +11,17 @@ local CONFIG = {
 	-- player, for example TraitWings, and it is set by the server.
 	TraitAttribute = "^Trait(%u%w*)$",
 
+	-- From the user's trait code export of version 396. The game's own Client.Wings script flies the character
+	-- when TraitWings is on, but gives up after 2 seconds unless WingState is set. "Fly" is one of its two states.
+	WingsAttribute = "TraitWings",
+	WingStateAttribute = "WingState",
+	WingState = "Fly",
+	-- The game describes this trait as "2x jump height."
+	HighJumpAttribute = "TraitHighJump",
+	HighJumpFactor = 2,
+	-- The Client script blacks out or greys the screen while these are on.
+	ScreenEffects = { TraitBlind = true, TraitColorblind = true } :: { [string]: boolean },
+
 	-- Inferred, not confirmed: version 396 has no attribute or panel row under the left-hand names.
 	Aliases = {
 		["Very Tall Legs"] = "VeryLongLegs",
@@ -800,6 +811,62 @@ function Override.onChanged(attribute: string)
 	end
 end
 
+-- Traits that are movement. The player's device moves their own character, so other players see the result.
+local Movement = {
+	notes = {
+		[CONFIG.WingsAttribute] = "Others should see you fly, but not the wings.",
+		[CONFIG.HighJumpAttribute] = "Others should see you jump higher.",
+	} :: { [string]: string },
+	wingStateSet = false,
+	humanoid = nil :: any,
+	jumpBase = nil :: number?,
+	jumpSet = nil :: number?,
+}
+
+function Movement.isLocal(attribute: string): boolean
+	return Override.value[attribute] == true and Override.original[attribute] ~= true
+end
+
+function Movement.step()
+	local wingState = LocalPlayer:GetAttribute(CONFIG.WingStateAttribute)
+	if Movement.isLocal(CONFIG.WingsAttribute) then
+		if wingState == nil then
+			Movement.wingStateSet = true
+			LocalPlayer:SetAttribute(CONFIG.WingStateAttribute, CONFIG.WingState)
+		end
+	elseif Movement.wingStateSet then
+		Movement.wingStateSet = false
+		if wingState == CONFIG.WingState then
+			LocalPlayer:SetAttribute(CONFIG.WingStateAttribute, nil)
+		end
+	end
+
+	local character = LocalPlayer.Character
+	local humanoid: any = character and character:FindFirstChildOfClass("Humanoid")
+	if humanoid ~= Movement.humanoid then
+		Movement.humanoid, Movement.jumpBase, Movement.jumpSet = humanoid, nil, nil
+	end
+	if not humanoid then
+		return
+	end
+	local property = humanoid.UseJumpPower and "JumpPower" or "JumpHeight"
+	if Movement.isLocal(CONFIG.HighJumpAttribute) then
+		-- Any other value was written by the game, for example as the character grows, so it is the new base.
+		if humanoid[property] ~= Movement.jumpSet then
+			Movement.jumpBase = humanoid[property]
+			-- Height grows with the square of JumpPower.
+			local factor = humanoid.UseJumpPower and math.sqrt(CONFIG.HighJumpFactor) or CONFIG.HighJumpFactor
+			humanoid[property] = humanoid[property] * factor
+			Movement.jumpSet = humanoid[property]
+		end
+	elseif Movement.jumpSet then
+		if humanoid[property] == Movement.jumpSet then
+			humanoid[property] = Movement.jumpBase
+		end
+		Movement.jumpBase, Movement.jumpSet = nil, nil
+	end
+end
+
 -- nil when this trait has no attribute, so nothing can be checked.
 local function serverHas(trait: any): boolean?
 	local attribute = trait.attribute
@@ -1389,7 +1456,7 @@ local function showRoute(problem: string?)
 	local title, text
 	if not route then
 		title = "Grant route: not set"
-		text = "The game's server won't be asked for anything. Trait buttons switch traits on or off on your screen only, so other players won't see them."
+		text = "Wings and High Jump are movement, so other players should see those. The other traits only change on your device, because the server decides how your body looks."
 	elseif route.confirmed then
 		title = "Grant route: confirmed"
 		text = Route.describe(route)
@@ -1423,7 +1490,8 @@ local function describeTrait(trait: any): string
 	if not trait.attribute then
 		table.insert(parts, "not found in this game version")
 	elseif Override.value[trait.attribute] ~= nil then
-		table.insert(parts, Override.value[trait.attribute] and "on for you only" or "off for you only")
+		local on = Override.value[trait.attribute]
+		table.insert(parts, on and (Movement.notes[trait.attribute] or "on for you only") or "off for you only")
 	elseif serverHas(trait) then
 		table.insert(parts, "you have it")
 	end
@@ -1464,11 +1532,15 @@ end
 local function switchLocally(trait: any, on: boolean): string
 	trait.result = nil
 	local ok = Override.set(trait, on)
+	Movement.step()
 	refreshButtons(trait)
 	if not ok then
 		return "This game version has no trait with that name."
 	end
-	return (on and "On" or "Off") .. " for you only. Other players and the server don't see it."
+	if Movement.notes[trait.attribute] then
+		return on and "On. " .. Movement.notes[trait.attribute] or "Off."
+	end
+	return (on and "On" or "Off") .. " for you only. Other players don't see it."
 end
 
 local function addTraitButton(section: any, trait: any)
@@ -1504,12 +1576,16 @@ TraitsTab:Button({
 		if not Route.current then
 			local count = 0
 			for _, trait in ipairs(Catalogue.list) do
-				if trait.attribute then
+				if trait.attribute and not CONFIG.ScreenEffects[trait.attribute] then
 					switchLocally(trait, true)
 					count += 1
 				end
 			end
-			notify("Get every trait", string.format("%d traits are on for you only.", count), "layers")
+			notify(
+				"Get every trait",
+				string.format("%d traits on. Others should see Wings and High Jump, the rest is for you only. Blind and Colorblind are skipped because they cover your screen.", count),
+				"layers"
+			)
 			return
 		end
 		exclusive("Get every trait", function()
@@ -1550,6 +1626,7 @@ TraitsTab:Button({
 	Icon = "undo-2",
 	Callback = guarded("Undo local traits", function()
 		Override.clear()
+		Movement.step()
 		for _, trait in ipairs(Catalogue.list) do
 			refreshButtons(trait)
 		end
@@ -1821,6 +1898,7 @@ local function stop()
 	end
 	table.clear(connections)
 	Override.clear()
+	Movement.step()
 end
 
 Window:OnDestroy(stop)
@@ -1883,6 +1961,7 @@ end
 task.spawn(guarded("Background loop", function()
 	while running do
 		Listener.drain()
+		Movement.step()
 		if panelDirtyAt and os.clock() - panelDirtyAt >= 3 then
 			panelDirtyAt = nil
 			Catalogue.readPanel()
