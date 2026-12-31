@@ -7,26 +7,37 @@ local CONFIG = {
 	-- Identity: apis.roblox.com, universe of root place 73997927105155, read 2026-12-31.
 	UniverseId = 10778979423,
 
-	-- The remote that grants a trait. Unknown for every build so far. Fill it in like this to hardcode it:
+	-- From the user's report of place version 396, 2026-12-31: every trait is a boolean attribute on the
+	-- player, for example TraitWings, and it is set by the server.
+	TraitAttribute = "^Trait(%u%w*)$",
+
+	-- Inferred, not confirmed: version 396 has no attribute or panel row under the left-hand names.
+	Aliases = {
+		["Very Tall Legs"] = "VeryLongLegs",
+		["Habsburg Jaw"] = "HabsburgChin",
+	} :: { [string]: string },
+
+	-- From the same report: scripts and calls that can explain how traits are given.
+	OwnerRemote = { "ReplicatedStorage", "OwnerPanel" },
+	OwnerRead = "Get",
+	SourceScripts = {
+		{ "Players", "$ME", "PlayerScripts", "Client", "OwnerPanel" },
+		{ "ReplicatedStorage", "Shared", "BodyTraits" },
+		{ "ReplicatedStorage", "Shared", "ShopCatalog" },
+		{ "Players", "$ME", "PlayerScripts", "Client", "Wings" },
+	},
+	SourceWindows = { { Script = { "Players", "$ME", "PlayerScripts", "Client" }, Find = "Diverge", Around = 25 } },
+	MaxSourceCharacters = 90000,
+
+	-- The remote that grants a trait. Unknown for version 396. Fill it in like this to hardcode it:
 	-- { Segments = { "ReplicatedStorage", "Folder", "Remote" }, Method = "FireServer", Args = { "$TRAIT" }, PlaceVersion = 123 }
 	-- Tokens: $TRAIT, $TRAIT:<style>, $ME, $CHARACTER, $NIL.
-	-- Styles: key, name, pascal, camel, snake, kebab, lower, upper, squash.
+	-- Styles: key, name, attribute, pascal, camel, snake, kebab, lower, upper, squash.
 	GrantRoute = UNSET :: any,
 
-	-- Argument layouts tried by "Find a working route". These are guesses, not known prototypes.
-	ProbeShapes = {
-		{ "$TRAIT" },
-		{ "$TRAIT", true },
-		{ "$ME", "$TRAIT" },
-		{ { "$TRAIT" } },
-	} :: { any },
-	ProbeStyles = { "key", "name", "pascal" },
-
-	ProbeWait = 0.9,
 	ConfirmWait = 2.5,
 	InvokeTimeout = 3,
 	GrantAllDelay = 0.35,
-	MaxProbeRemotes = 16,
 
 	MaxStateNodes = 6000,
 	MaxModules = 60,
@@ -37,6 +48,7 @@ local CONFIG = {
 	Folder = "EvolutionSim",
 	RouteFile = "EvolutionSim/route.json",
 	ReportFile = "EvolutionSim/report.txt",
+	SourceFile = "EvolutionSim/source.txt",
 
 	WindUI = {
 		"https://github.com/Footagesus/WindUI/releases/download/1.6.65/main.lua",
@@ -104,16 +116,18 @@ local function capitalize(word: string): string
 	return string.upper(string.sub(word, 1, 1)) .. string.sub(word, 2)
 end
 
-local STYLE_ORDER = { "key", "name", "pascal", "camel", "snake", "kebab", "lower", "upper", "squash" }
+local STYLE_ORDER = { "key", "name", "attribute", "pascal", "camel", "snake", "kebab", "lower", "upper", "squash" }
 
 function Core.renderTrait(trait: any, style: string?): string
 	if style == nil or style == "key" then
 		return trait.key or trait.name
 	elseif style == "name" then
 		return trait.name
+	elseif style == "attribute" and trait.attributeKey then
+		return trait.attributeKey
 	end
 	local words = Core.words(trait.name)
-	if style == "pascal" or style == "camel" then
+	if style == "pascal" or style == "camel" or style == "attribute" then
 		local out = {}
 		for index, word in ipairs(words) do
 			out[index] = (style == "camel" and index == 1) and word or capitalize(word)
@@ -135,7 +149,8 @@ end
 
 function Core.styleOf(trait: any, value: string): string?
 	for _, style in ipairs(STYLE_ORDER) do
-		if (style ~= "key" or trait.key ~= nil) and Core.renderTrait(trait, style) == value then
+		local known = (style ~= "key" or trait.key ~= nil) and (style ~= "attribute" or trait.attributeKey ~= nil)
+		if known and Core.renderTrait(trait, style) == value then
 			return style
 		end
 	end
@@ -175,53 +190,59 @@ local STRONG_WORDS = {
 	genetics = true,
 	dna = true,
 }
-local TOOL_WORDS = { admin = true, debug = true, dev = true, developer = true, cheat = true, cheats = true, command = true, commands = true, cmd = true }
+local TOOL_WORDS = { owner = true, admin = true, debug = true, dev = true, developer = true, cheat = true, cheats = true, command = true, commands = true, cmd = true }
 local VERB_WORDS = { give = true, grant = true, add = true, set = true, apply = true, equip = true, choose = true, select = true, pick = true, unlock = true, force = true }
-local DENY_WORDS = {
-	remove = true,
-	delete = true,
-	reset = true,
-	clear = true,
-	wipe = true,
-	lose = true,
-	kill = true,
-	die = true,
-	kick = true,
-	ban = true,
-	report = true,
-	flag = true,
-	detect = true,
-	anti = true,
-	anticheat = true,
-	exploit = true,
-	log = true,
-	analytics = true,
-	purchase = true,
-	buy = true,
-	product = true,
-	gamepass = true,
-	robux = true,
-	donate = true,
-	teleport = true,
-	shutdown = true,
-}
-
--- Returns the score and whether the remote may be fired without the user picking it.
-function Core.scoreRemote(name: string, parentName: string): (number, boolean)
-	local strong, tool, verb, denied = false, false, false, false
+-- Only orders the remote list, best matches first.
+function Core.scoreRemote(name: string, parentName: string): number
+	local strong, tool, verb, parentStrong = false, false, false, false
 	for _, word in ipairs(Core.words(name)) do
 		strong = strong or STRONG_WORDS[word] == true
 		tool = tool or TOOL_WORDS[word] == true
 		verb = verb or VERB_WORDS[word] == true
-		denied = denied or DENY_WORDS[word] == true
 	end
-	local parentStrong = false
 	for _, word in ipairs(Core.words(parentName)) do
 		parentStrong = parentStrong or STRONG_WORDS[word] == true
-		denied = denied or word == "anticheat"
 	end
-	local score = (strong and 4 or 0) + (verb and 2 or 0) + (tool and 2 or 0) + (parentStrong and 1 or 0)
-	return score, not denied and (strong or tool or parentStrong)
+	return (strong and 4 or 0) + (verb and 2 or 0) + (tool and 2 or 0) + (parentStrong and 1 or 0)
+end
+
+-- "Chadish Arms / Stacy Arms" is one trait with two names.
+function Core.idsOf(name: string): { string }
+	local ids = { Core.norm(name) }
+	if string.find(name, "/", 1, true) then
+		for part in string.gmatch(name, "[^/]+") do
+			local id = Core.norm(part)
+			if id ~= "" then
+				table.insert(ids, id)
+			end
+		end
+	end
+	return ids
+end
+
+function Core.titleFromKey(key: string): string
+	local out = {}
+	for index, word in ipairs(Core.words(key)) do
+		out[index] = capitalize(word)
+	end
+	return table.concat(out, " ")
+end
+
+-- Line ranges around every line containing the text, with overlaps merged.
+function Core.windows(lines: { string }, needle: string, around: number): { { number } }
+	local ranges: { { number } } = {}
+	for index, line in ipairs(lines) do
+		if string.find(line, needle, 1, true) then
+			local from, to = math.max(1, index - around), math.min(#lines, index + around)
+			local last = ranges[#ranges]
+			if last and from <= last[2] + 1 then
+				last[2] = to
+			else
+				table.insert(ranges, { from, to })
+			end
+		end
+	end
+	return ranges
 end
 
 local NAME_FIELDS = { "DisplayName", "displayName", "Name", "name", "Title", "title", "Id", "id", "Key", "key" }
@@ -394,42 +415,6 @@ function Core.isPlainData(value: any): boolean
 	return kind == "string" or kind == "boolean" or (kind == "number" and value == value and math.abs(value) ~= math.huge)
 end
 
-local function truthy(value: any): boolean
-	return value ~= nil and value ~= false and value ~= 0 and value ~= ""
-end
-
--- Whether a decoded or raw value names the trait as something held, not as { Wings = false }.
-function Core.valueNames(value: any, id: string, decode: ((string) -> any)?): boolean
-	if type(value) == "table" then
-		for key, inner in next, value do
-			if type(key) == "string" and Core.norm(key) == id and truthy(inner) then
-				return true
-			elseif Core.valueNames(inner, id, nil) then
-				return true
-			end
-		end
-		return false
-	elseif type(value) ~= "string" then
-		return false
-	end
-	local plain = Core.stripRich(value)
-	if Core.norm(plain) == id then
-		return true
-	end
-	if decode and string.find(plain, "^%s*[%[{]") then
-		local ok, decoded = pcall(decode, plain)
-		if ok and type(decoded) == "table" then
-			return Core.valueNames(decoded, id, nil)
-		end
-	end
-	for piece in string.gmatch(plain, "[^,;|\n]+") do
-		if Core.norm(piece) == id then
-			return true
-		end
-	end
-	return false
-end
-
 ---------------------------------------------------------------------------------------------------
 -- Environment
 ---------------------------------------------------------------------------------------------------
@@ -445,7 +430,6 @@ end
 
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
-local CollectionService = game:GetService("CollectionService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local LocalPlayer = Players.LocalPlayer
 
@@ -537,48 +521,66 @@ end
 
 local Catalogue = { byId = {} :: { [string]: any }, list = {} :: { any }, onAdded = nil :: any, onChanged = nil :: any }
 
-function Catalogue.put(name: string, fields: any)
-	local id = Core.norm(name)
-	local trait = Catalogue.byId[id]
-	if not trait and fields.key then
-		trait = Catalogue.byId[Core.norm(fields.key)]
+function Catalogue.put(name: string, fields: any): any
+	local ids = Core.idsOf(name)
+	if fields.key then
+		table.insert(ids, Core.norm(fields.key))
+	end
+	local trait
+	for _, id in ipairs(ids) do
+		trait = trait or Catalogue.byId[id]
 	end
 	if trait then
 		local changed = false
+		for _, id in ipairs(ids) do
+			Catalogue.byId[id] = Catalogue.byId[id] or trait
+		end
 		if fields.live then
-			for _, field in ipairs({ "key", "rarity", "chance" }) do
+			for _, field in ipairs({ "key", "rarity", "chance", "attribute", "attributeKey" }) do
 				if fields[field] ~= nil and trait[field] ~= fields[field] then
 					trait[field] = fields[field]
 					changed = true
 				end
 			end
-			if not trait.live or trait.name ~= name then
-				trait.name, trait.live, trait.source = name, true, fields.source
+			-- Names made from attribute keys never replace a name the game shows.
+			local replace = if fields.nameFromKey
+				then not trait.live and Core.norm(trait.name) ~= Core.norm(name)
+				else not trait.live or trait.name ~= name
+			if replace then
+				trait.name, trait.source = name, fields.source
 				changed = true
 			end
-			Catalogue.byId[id] = trait
+			trait.live = true
 		end
 		if changed and Catalogue.onChanged then
 			Catalogue.onChanged(trait)
 		end
-		return
+		return trait
 	end
 	trait = {
-		id = id,
+		id = ids[1],
 		name = name,
 		key = fields.key,
 		rarity = fields.rarity,
 		chance = fields.chance,
+		attribute = fields.attribute,
+		attributeKey = fields.attributeKey,
 		live = fields.live == true,
 		source = fields.source,
 	}
-	Catalogue.byId[id] = trait
+	for _, id in ipairs(ids) do
+		Catalogue.byId[id] = trait
+	end
 	table.insert(Catalogue.list, trait)
 	if Catalogue.onAdded then
 		Catalogue.onAdded(trait)
 	end
+	return trait
 end
 
+for name, key in pairs(CONFIG.Aliases) do
+	Catalogue.byId[Core.norm(key)] = Catalogue.put(name, { source = "alias" })
+end
 for _, name in ipairs(BEST_TRAITS) do
 	Catalogue.put(name, { source = "your list" })
 end
@@ -588,6 +590,26 @@ end
 for _, name in ipairs(PAGE_TRAITS) do
 	Catalogue.put(name, { source = "game page" })
 end
+
+function Catalogue.readAttributes(): number
+	local count = 0
+	for attribute, value in pairs(LocalPlayer:GetAttributes()) do
+		local key = type(value) == "boolean" and string.match(attribute, CONFIG.TraitAttribute)
+		if key then
+			count += 1
+			Catalogue.put(Core.titleFromKey(key), {
+				attribute = attribute,
+				attributeKey = key,
+				live = true,
+				nameFromKey = true,
+				source = "player attribute",
+			})
+		end
+	end
+	return count
+end
+
+Catalogue.readAttributes()
 
 -- Reads "<name>    <rarity> • <chance>%" rows from the game's own trait panel.
 function Catalogue.readPanel(): number
@@ -745,51 +767,48 @@ local function eachStateNode(roots: { Instance }, visit: (Instance, boolean) -> 
 	end
 end
 
-local function evidenceFor(trait: any, roots: { Instance }): { [string]: boolean }
-	local ids = { trait.id }
-	if trait.key and Core.norm(trait.key) ~= trait.id then
-		table.insert(ids, Core.norm(trait.key))
+-- Local changes: the attribute is set on this device only. The game's client scripts may react to it, but
+-- the server and other players keep the real value.
+local Override = { original = {} :: { [string]: any }, value = {} :: { [string]: boolean } }
+
+function Override.set(trait: any, on: boolean): boolean
+	local attribute = trait.attribute
+	if not attribute then
+		return false
 	end
-	local evidence = {}
-	eachStateNode(roots, function(node: any, isRoot: boolean)
-		local where = node.Name
-		for _, id in ipairs(ids) do
-			if not isRoot and Core.norm(node.Name) == id then
-				if not node:IsA("ValueBase") or truthy(node.Value) then
-					evidence["named " .. where] = true
-				end
-			end
-			if node:IsA("StringValue") and Core.valueNames(node.Value, id, decodeJson) then
-				evidence["value of " .. where] = true
-			elseif node:IsA("TextLabel") and Core.valueNames(node.Text, id, nil) then
-				evidence["label " .. where] = true
-			end
-			for name, value in pairs(node:GetAttributes()) do
-				if (Core.norm(name) == id and truthy(value)) or Core.valueNames(value, id, decodeJson) then
-					evidence["attribute " .. name .. " on " .. where] = true
-				end
-			end
-			for _, tag in ipairs(CollectionService:GetTags(node)) do
-				if Core.norm(tag) == id then
-					evidence["tag " .. tag .. " on " .. where] = true
-				end
-			end
-		end
-	end)
-	return evidence
+	if Override.original[attribute] == nil then
+		Override.original[attribute] = LocalPlayer:GetAttribute(attribute)
+	end
+	Override.value[attribute] = on
+	LocalPlayer:SetAttribute(attribute, on)
+	return true
 end
 
-local function waitForNewEvidence(trait: any, before: { [string]: boolean }, seconds: number): string?
-	local started = os.clock()
-	repeat
-		task.wait(0.2)
-		for item in pairs(evidenceFor(trait, stateRoots())) do
-			if not before[item] then
-				return item
-			end
+function Override.clear(attribute: string?)
+	for name, original in pairs(table.clone(Override.original)) do
+		if attribute == nil or name == attribute then
+			Override.original[name], Override.value[name] = nil, nil
+			LocalPlayer:SetAttribute(name, original)
 		end
-	until not running or os.clock() - started >= seconds
-	return nil
+	end
+end
+
+-- A different value arriving means the server wrote it, so the local change is over.
+function Override.onChanged(attribute: string)
+	if Override.value[attribute] ~= nil and LocalPlayer:GetAttribute(attribute) ~= Override.value[attribute] then
+		Override.original[attribute], Override.value[attribute] = nil, nil
+	end
+end
+
+-- nil when this trait has no attribute, so nothing can be checked.
+local function serverHas(trait: any): boolean?
+	local attribute = trait.attribute
+	if not attribute then
+		return nil
+	elseif Override.original[attribute] ~= nil then
+		return Override.original[attribute] == true
+	end
+	return LocalPlayer:GetAttribute(attribute) == true
 end
 
 ---------------------------------------------------------------------------------------------------
@@ -806,14 +825,14 @@ function Remotes.scan()
 		end
 		seen[instance] = true
 		local parentName = instance.Parent and instance.Parent.Name or ""
-		local score, probeable = Core.scoreRemote(instance.Name, parentName)
+		local score = Core.scoreRemote(instance.Name, parentName)
 		local label = labelOf(instance)
 		local unique, copy = label, 2
 		while byLabel[unique] do
 			unique = label .. " #" .. copy
 			copy += 1
 		end
-		local record = { instance = instance, label = unique, score = score, probeable = probeable }
+		local record = { instance = instance, label = unique, score = score }
 		byLabel[unique] = record
 		table.insert(list, record)
 	end
@@ -962,85 +981,29 @@ function Route.fire(route: any, trait: any): (boolean, string?)
 	return ok, not ok and tostring(problem) or nil
 end
 
--- "confirmed" means the server replicated the trait back. "owned" means it was already listed before
--- the call. "sent" means only that the call went out.
+-- "confirmed": the server turned the trait's attribute on after the call. "owned": it was on already.
+-- "sent": the call went out and nothing changed. "unchecked": this trait has no attribute to check.
 local function grant(route: any, trait: any, seconds: number): (string, string?)
-	local before = evidenceFor(trait, stateRoots())
+	if trait.attribute then
+		Override.clear(trait.attribute)
+	end
+	local before = serverHas(trait)
 	local ok, detail = Route.fire(route, trait)
 	if not ok then
 		return "failed", detail
+	elseif before == nil then
+		return "unchecked", detail
+	elseif before then
+		return "owned", detail
 	end
-	local proof = waitForNewEvidence(trait, before, seconds)
-	if proof then
-		return "confirmed", proof
-	elseif next(before) then
-		return "owned", (next(before))
-	end
+	local started = os.clock()
+	repeat
+		task.wait(0.1)
+		if serverHas(trait) then
+			return "confirmed", trait.attribute .. " is on"
+		end
+	until not running or os.clock() - started >= seconds
 	return "sent", detail
-end
-
-local function withStyle(shape: any, style: string): any
-	if shape == "$TRAIT" then
-		return "$TRAIT:" .. style
-	elseif type(shape) == "table" then
-		local out = {}
-		for key, value in next, shape do
-			out[key] = withStyle(value, style)
-		end
-		return out
-	end
-	return shape
-end
-
-local function probeRoutes(trait: any, isCancelled: () -> boolean, onProgress: (number, number, string) -> ()): (any, string)
-	local held = next(evidenceFor(trait, stateRoots()))
-	if held then
-		return nil, string.format("You already seem to have %s (%s). Pick a trait you don't have.", trait.name, held)
-	end
-	local styles, usedText = {}, {}
-	for _, style in ipairs(CONFIG.ProbeStyles) do
-		local text = Core.renderTrait(trait, style)
-		if not usedText[text] then
-			usedText[text] = true
-			table.insert(styles, style)
-		end
-	end
-	local candidates = {}
-	for _, record in ipairs(Remotes.list) do
-		if record.probeable and #candidates < CONFIG.MaxProbeRemotes then
-			table.insert(candidates, record)
-		end
-	end
-	if #candidates == 0 then
-		return nil, "No remote in this version has a trait or admin style name. Use the copied report instead."
-	end
-	local total, step = #candidates * #CONFIG.ProbeShapes * #styles, 0
-	for _, record in ipairs(candidates) do
-		for _, shape in ipairs(CONFIG.ProbeShapes) do
-			for _, style in ipairs(styles) do
-				if isCancelled() or not running then
-					return nil, "Stopped."
-				end
-				step += 1
-				onProgress(step, total, record.label)
-				local route = {
-					remote = record.instance,
-					label = record.label,
-					method = methodFor(record.instance),
-					args = withStyle(shape, style),
-					source = "search",
-					placeVersion = game.PlaceVersion,
-					detached = segmentsOf(record.instance) == nil,
-				}
-				local status = grant(route, trait, CONFIG.ProbeWait)
-				if status == "confirmed" then
-					route.confirmed = true
-					return route, "Found it."
-				end
-			end
-		end
-	end
-	return nil, string.format("Tried %d calls on %d remotes. None of them gave you %s.", total, #candidates, trait.name)
 end
 
 ---------------------------------------------------------------------------------------------------
@@ -1128,6 +1091,15 @@ end
 
 local Report = {}
 
+function Report.mask(text: string): string
+	for _, private in ipairs({ LocalPlayer.Name, LocalPlayer.DisplayName, tostring(LocalPlayer.UserId) }) do
+		if #private >= 3 then
+			text = string.gsub(text, (string.gsub(private, "%p", "%%%0")), "(me)")
+		end
+	end
+	return text
+end
+
 function Report.callSites(onProgress: (string) -> ()): { string }
 	if type(decompile) ~= "function" then
 		return { "(this executor has no decompile, so no call sites)" }
@@ -1197,13 +1169,13 @@ function Report.build(onProgress: (string) -> ()): string
 	add("has writefile: %s", tostring(type(writefile) == "function"))
 	add("route: %s", Route.current and Route.describe(Route.current) or UNSET)
 
-	heading("Remotes (score, auto-search allowed, class, path)")
+	heading("Remotes (score, class, path)")
 	for index, record in ipairs(Remotes.list) do
 		if index > 300 then
 			add("(%d more)", #Remotes.list - 300)
 			break
 		end
-		add("%d %s %s %s", record.score, tostring(record.probeable), record.instance.ClassName, record.label)
+		add("%d %s %s", record.score, record.instance.ClassName, record.label)
 	end
 
 	heading("Modules in ReplicatedStorage")
@@ -1217,9 +1189,9 @@ function Report.build(onProgress: (string) -> ()): string
 		end
 	end
 
-	heading("Traits (name, key, rarity, source)")
+	heading("Traits (name, key, attribute, rarity, source)")
 	for _, trait in ipairs(Catalogue.list) do
-		add("%s | %s | %s | %s", trait.name, trait.key or "?", trait.rarity or "?", trait.source)
+		add("%s | %s | %s | %s | %s", trait.name, trait.key or "?", trait.attribute or "?", trait.rarity or "?", trait.source)
 	end
 
 	heading("Replicated player state")
@@ -1250,11 +1222,78 @@ function Report.build(onProgress: (string) -> ()): string
 		table.insert(out, line)
 	end
 
-	local text = table.concat(out, "\n")
-	for _, private in ipairs({ LocalPlayer.Name, LocalPlayer.DisplayName, tostring(LocalPlayer.UserId) }) do
-		if #private >= 3 then
-			text = string.gsub(text, (string.gsub(private, "%p", "%%%0")), "(me)")
+	return Report.mask(table.concat(out, "\n"))
+end
+
+-- The code that decides how traits are given, plus the owner panel's answer to the call the game's own
+-- client makes to it.
+function Report.sources(onProgress: (string) -> ()): string
+	local out = { string.format("Evolution Sim trait code, place version %d", game.PlaceVersion) }
+	local function heading(text: string)
+		table.insert(out, "\n== " .. text)
+	end
+
+	heading("Owner panel reply to " .. CONFIG.OwnerRead)
+	local remote: any = resolveSegments(CONFIG.OwnerRemote)
+	if remote and remote:IsA("RemoteFunction") then
+		local ok, reply = withTimeout(CONFIG.InvokeTimeout, function()
+			return remote.InvokeServer(remote, CONFIG.OwnerRead)
+		end)
+		local encoded, text = pcall(HttpService.JSONEncode, HttpService, reply)
+		table.insert(out, (ok and "answered " or "error ") .. typeof(reply) .. ": " .. (encoded and text or tostring(reply)))
+	else
+		table.insert(out, "(remote not in this version)")
+	end
+
+	if type(decompile) ~= "function" then
+		table.insert(out, "(this executor has no decompile)")
+		return Report.mask(table.concat(out, "\n"))
+	end
+
+	local function linesOf(segments: { string }): { string }?
+		local path = table.concat(segments, ".")
+		onProgress("Reading " .. path)
+		local target = resolveSegments(segments)
+		if not target then
+			table.insert(out, "(not in this version: " .. path .. ")")
+			return nil
 		end
+		local ok, source = withTimeout(20, decompile, target)
+		if not ok or type(source) ~= "string" then
+			table.insert(out, "(could not decompile " .. path .. ": " .. tostring(source) .. ")")
+			return nil
+		end
+		return string.split(source, "\n")
+	end
+
+	for _, window in ipairs(CONFIG.SourceWindows) do
+		heading(string.format("%s, around %q", table.concat(window.Script, "."), window.Find))
+		local lines = linesOf(window.Script)
+		if lines then
+			for _, range in ipairs(Core.windows(lines, window.Find, window.Around)) do
+				table.insert(out, string.format("-- lines %d to %d", range[1], range[2]))
+				table.insert(out, table.concat(lines, "\n", range[1], range[2]))
+			end
+			heading(table.concat(window.Script, ".") .. ", lines that read trait attributes")
+			for index, line in ipairs(lines) do
+				if string.find(line, '"Trait', 1, true) then
+					table.insert(out, string.format("%d  %s", index, string.sub((string.gsub(line, "^%s+", "")), 1, 300)))
+				end
+			end
+		end
+	end
+	for _, segments in ipairs(CONFIG.SourceScripts) do
+		heading(table.concat(segments, "."))
+		local lines = linesOf(segments)
+		if lines then
+			table.insert(out, table.concat(lines, "\n"))
+		end
+	end
+
+	local text = Report.mask(table.concat(out, "\n"))
+	if #text > CONFIG.MaxSourceCharacters then
+		text = string.sub(text, 1, CONFIG.MaxSourceCharacters)
+			.. string.format("\n(cut at %d of %d characters)", CONFIG.MaxSourceCharacters, #text)
 	end
 	return text
 end
@@ -1350,7 +1389,7 @@ local function showRoute(problem: string?)
 	local title, text
 	if not route then
 		title = "Grant route: not set"
-		text = "Trait buttons can't send anything yet. Open the Route tab and tap Find a working route."
+		text = "The game's server won't be asked for anything. Trait buttons switch traits on or off on your screen only, so other players won't see them."
 	elseif route.confirmed then
 		title = "Grant route: confirmed"
 		text = Route.describe(route)
@@ -1381,8 +1420,12 @@ local function describeTrait(trait: any): string
 	if trait.rarity then
 		table.insert(parts, trait.chance and string.format("%s, %g%%", trait.rarity, trait.chance) or trait.rarity)
 	end
-	if not trait.live then
-		table.insert(parts, "name from " .. trait.source .. ", not read from the game yet")
+	if not trait.attribute then
+		table.insert(parts, "not found in this game version")
+	elseif Override.value[trait.attribute] ~= nil then
+		table.insert(parts, Override.value[trait.attribute] and "on for you only" or "off for you only")
+	elseif serverHas(trait) then
+		table.insert(parts, "you have it")
 	end
 	if trait.result then
 		table.insert(parts, trait.result)
@@ -1399,8 +1442,9 @@ end
 
 local RESULT_TEXT = {
 	confirmed = "got it",
-	owned = "sent, but you already seemed to have it",
-	sent = "sent, no change seen",
+	owned = "sent, but you already had it",
+	sent = "sent, the server didn't give it",
+	unchecked = "sent, can't be checked",
 	failed = "call failed",
 }
 
@@ -1417,12 +1461,14 @@ local function giveTrait(trait: any): string
 	return status .. (detail and (": " .. detail) or "")
 end
 
-local function requireRoute(): boolean
-	if Route.current then
-		return true
+local function switchLocally(trait: any, on: boolean): string
+	trait.result = nil
+	local ok = Override.set(trait, on)
+	refreshButtons(trait)
+	if not ok then
+		return "This game version has no trait with that name."
 	end
-	notify("No grant route yet", "Open the Route tab and tap Find a working route first.", "route")
-	return false
+	return (on and "On" or "Off") .. " for you only. Other players and the server don't see it."
 end
 
 local function addTraitButton(section: any, trait: any)
@@ -1431,11 +1477,14 @@ local function addTraitButton(section: any, trait: any)
 		Desc = describeTrait(trait),
 		Icon = "dna",
 		Callback = guarded(trait.name, function()
-			if requireRoute() then
-				exclusive("Getting " .. trait.name, function()
-					notify(trait.name, giveTrait(trait), "dna")
-				end)
+			if not Route.current then
+				local on = trait.attribute ~= nil and LocalPlayer:GetAttribute(trait.attribute) == true
+				notify(trait.name, switchLocally(trait, not on), "dna")
+				return
 			end
+			exclusive("Getting " .. trait.name, function()
+				notify(trait.name, giveTrait(trait), "dna")
+			end)
 		end),
 	})
 	buttons[trait] = buttons[trait] or {}
@@ -1449,14 +1498,22 @@ end
 
 TraitsTab:Button({
 	Title = "Get every trait",
-	Desc = "Sends every trait in the list, one after another",
+	Desc = "Every trait in the list, one after another",
 	Icon = "layers",
 	Callback = guarded("Get every trait", function()
-		if not requireRoute() then
+		if not Route.current then
+			local count = 0
+			for _, trait in ipairs(Catalogue.list) do
+				if trait.attribute then
+					switchLocally(trait, true)
+					count += 1
+				end
+			end
+			notify("Get every trait", string.format("%d traits are on for you only.", count), "layers")
 			return
 		end
 		exclusive("Get every trait", function()
-			local tally = { confirmed = 0, owned = 0, sent = 0, failed = 0 }
+			local tally = { confirmed = 0, owned = 0, sent = 0, unchecked = 0, failed = 0 }
 			for _, trait in ipairs(table.clone(Catalogue.list)) do
 				if cancelRequested or not running then
 					break
@@ -1468,10 +1525,11 @@ TraitsTab:Button({
 			notify(
 				"Get every trait",
 				string.format(
-					"%d confirmed, %d already listed before, %d sent with no change seen, %d failed",
+					"%d confirmed, %d you already had, %d the server didn't give, %d can't be checked, %d failed",
 					tally.confirmed,
 					tally.owned,
 					tally.sent,
+					tally.unchecked,
 					tally.failed
 				),
 				"layers"
@@ -1486,6 +1544,18 @@ end
 
 TraitsTab:Button({ Title = "Stop", Desc = "Stops the running job after its current step", Icon = "square", Callback = stopWork })
 
+TraitsTab:Button({
+	Title = "Undo local traits",
+	Desc = "Puts back what the server really gave you",
+	Icon = "undo-2",
+	Callback = guarded("Undo local traits", function()
+		Override.clear()
+		for _, trait in ipairs(Catalogue.list) do
+			refreshButtons(trait)
+		end
+	end),
+})
+
 local refreshCatalogue
 TraitsTab:Button({
 	Title = "Refresh trait list",
@@ -1494,11 +1564,11 @@ TraitsTab:Button({
 	Callback = guarded("Refresh trait list", function()
 		local before = #Catalogue.list
 		refreshCatalogue()
-		local live = 0
+		local found = 0
 		for _, trait in ipairs(Catalogue.list) do
-			live += trait.live and 1 or 0
+			found += trait.attribute and 1 or 0
 		end
-		notify("Trait list", string.format("%d traits, %d read from the game, %d new", #Catalogue.list, live, #Catalogue.list - before))
+		notify("Trait list", string.format("%d traits, %d in this game version, %d new", #Catalogue.list, found, #Catalogue.list - before))
 	end),
 })
 
@@ -1509,7 +1579,7 @@ end
 
 -- Route tab
 
-local testTrait: any = Catalogue.byId[Core.norm(BEST_TRAITS[1])]
+local testTrait: any = Catalogue.byId[Core.norm("Wings")]
 
 local function traitNames(): { string }
 	local names = {}
@@ -1530,33 +1600,6 @@ local testDropdown = RouteTab:Dropdown({
 		testTrait = Catalogue.byId[Core.norm(name)] or testTrait
 	end),
 })
-
-local searchButton
-searchButton = RouteTab:Button({
-	Title = "Find a working route",
-	Desc = "Sends the test trait to trait and admin style remotes until one works",
-	Icon = "search",
-	Callback = guarded("Route search", function()
-		exclusive("Route search", function()
-			Remotes.scan()
-			local route, message = probeRoutes(testTrait, function()
-				return cancelRequested
-			end, function(step, total, label)
-				searchButton:SetDesc(Core.escapeRich(string.format("%d of %d: %s", step, total, label)))
-			end)
-			searchButton:SetDesc(Core.escapeRich(message))
-			if route then
-				Route.set(route)
-				local saved, problem = Route.save(route)
-				notify("Route found", saved and "Saved for this game version." or ("Works now, but not saved: " .. tostring(problem)), "check")
-			else
-				notify("Route search", message, "search")
-			end
-		end)
-	end),
-})
-
-RouteTab:Button({ Title = "Stop", Desc = "Stops the search", Icon = "square", Callback = stopWork })
 
 local capturedCard
 local learnToggle
@@ -1687,34 +1730,50 @@ local reportCard = ReportTab:Paragraph({
 	Desc = "Lists the game's remotes, trait data and client calls. Your name and user id are replaced with (me).",
 })
 
+local function deliver(text: string, file: string)
+	local done = {}
+	local copy = setclipboard or toclipboard
+	if type(copy) == "function" and pcall(copy, text) then
+		table.insert(done, "copied")
+	end
+	if type(writefile) == "function" and pcall(function()
+		ensureFolder()
+		writefile(file, text)
+	end) then
+		table.insert(done, "saved to " .. file)
+	end
+	if #done == 0 then
+		print(text)
+	end
+	local outcome = #done > 0 and table.concat(done, " and ") or "printed to the console, because this executor can't copy or save"
+	reportCard:SetDesc(string.format("%d characters, %s", #text, outcome))
+	notify("Ready", outcome, "clipboard-check")
+end
+
+local function showProgress(progress: string)
+	reportCard:SetDesc(Core.escapeRich(progress))
+end
+
+ReportTab:Button({
+	Title = "Copy trait code",
+	Desc = "Copies the game code that decides how traits are given",
+	Icon = "file-code",
+	Callback = guarded("Copy trait code", function()
+		exclusive("Copy trait code", function()
+			deliver(Report.sources(showProgress), CONFIG.SourceFile)
+		end)
+	end),
+})
+
 ReportTab:Button({
 	Title = "Copy report",
-	Desc = "Copies it and saves " .. CONFIG.ReportFile,
+	Desc = "Copies the list of remotes, traits and calls",
 	Icon = "clipboard-copy",
 	Callback = guarded("Copy report", function()
-		exclusive("Report", function()
+		exclusive("Copy report", function()
 			Remotes.scan()
 			refreshCatalogue()
-			local text = Report.build(function(progress)
-				reportCard:SetDesc(progress)
-			end)
-			local done = {}
-			local copy = setclipboard or toclipboard
-			if type(copy) == "function" and pcall(copy, text) then
-				table.insert(done, "copied")
-			end
-			if type(writefile) == "function" and pcall(function()
-				ensureFolder()
-				writefile(CONFIG.ReportFile, text)
-			end) then
-				table.insert(done, "saved to " .. CONFIG.ReportFile)
-			end
-			local outcome = #done > 0 and table.concat(done, " and ") or "printed to the console, because this executor can't copy or save"
-			if #done == 0 then
-				print(text)
-			end
-			reportCard:SetDesc(string.format("%d characters, %s", #text, outcome))
-			notify("Report ready", outcome, "clipboard-check")
+			deliver(Report.build(showProgress), CONFIG.ReportFile)
 		end)
 	end),
 })
@@ -1742,6 +1801,7 @@ local function syncDropdown()
 end
 
 refreshCatalogue = function()
+	Catalogue.readAttributes()
 	Catalogue.readPanel()
 	Catalogue.readModules()
 	syncDropdown()
@@ -1760,6 +1820,7 @@ local function stop()
 		connection:Disconnect()
 	end
 	table.clear(connections)
+	Override.clear()
 end
 
 Window:OnDestroy(stop)
@@ -1783,6 +1844,28 @@ remoteDropdown:Refresh(remoteLabels())
 showRoute(Route.load())
 
 task.spawn(guarded("Reading the trait list", refreshCatalogue))
+
+local traitByAttribute: { [string]: any } = {}
+table.insert(
+	connections,
+	LocalPlayer.AttributeChanged:Connect(function(attribute)
+		if not string.match(attribute, CONFIG.TraitAttribute) then
+			return
+		end
+		Override.onChanged(attribute)
+		if not traitByAttribute[attribute] then
+			Catalogue.readAttributes()
+			for _, trait in ipairs(Catalogue.list) do
+				if trait.attribute then
+					traitByAttribute[trait.attribute] = trait
+				end
+			end
+		end
+		if traitByAttribute[attribute] then
+			refreshButtons(traitByAttribute[attribute])
+		end
+	end)
+)
 
 local panelDirtyAt: number? = nil
 local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
